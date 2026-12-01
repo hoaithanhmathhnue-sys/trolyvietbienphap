@@ -48,10 +48,11 @@ import { ApiKeyModal } from './components/ApiKeyModal';
 
 import {
   FileText, Brain, LayoutTemplate, PenTool, BookOpen, User, Users,
-  CheckCircle, ChevronRight, Save, Wand2, Download, Trash2, Settings, AlertTriangle, RefreshCw, Microscope
+  CheckCircle, ChevronRight, Save, Wand2, Download, Trash2, Settings, AlertTriangle, RefreshCw, Microscope, LogOut
 } from 'lucide-react';
 
 import { LockScreen } from './components/LockScreen';
+import { bienPhapAuthService, AuthSnapshot } from './services/bienPhapAuthService';
 import ReviewOldDocPanel from './components/ReviewOldDocPanel';
 import TeachingMethodsCatalog from './components/TeachingMethodsCatalog';
 
@@ -123,9 +124,14 @@ YÊU CẦU ĐẶC BIỆT KHI VIẾT BÀI / LẬP DÀN Ý:
 };
 
 const App: React.FC = () => {
-  // Lock Screen State
-  const [isUnlocked, setIsUnlocked] = useState(false);
-  const [checkingAuth, setCheckingAuth] = useState(true);
+  // Auth, License & Single-Session State (Firebase Google/Email + SePay QR + Legacy Accounts)
+  const [authSnap, setAuthSnap] = useState<AuthSnapshot>(() => bienPhapAuthService.getSnapshot());
+  const isUnlocked = authSnap.unlocked;
+  const checkingAuth = !authSnap.ready;
+
+  useEffect(() => {
+    return bienPhapAuthService.subscribe(setAuthSnap);
+  }, []);
 
   // Session Restore State
   const [showRestoreModal, setShowRestoreModal] = useState(false);
@@ -185,11 +191,6 @@ const App: React.FC = () => {
 
   // Check LocalStorage on Mount
   useEffect(() => {
-    const authState = localStorage.getItem('skkn_app_unlocked');
-    if (authState === 'true') {
-      setIsUnlocked(true);
-    }
-
     // Dọn dẹp toàn bộ khóa model cũ để tự động nâng cấp lên gemini-4-hydrogen (api.md v5.0)
     LEGACY_GEMINI_MODEL_STORAGE_KEYS.forEach(k => localStorage.removeItem(k));
 
@@ -263,8 +264,6 @@ const App: React.FC = () => {
       console.warn('Không thể đọc phiên đã lưu:', e);
       localStorage.removeItem(SESSION_SAVE_KEY);
     }
-
-    setCheckingAuth(false);
   }, []);
 
   const handleSaveApiKey = (key: string, model: string, newProvider?: AiProvider) => {
@@ -305,11 +304,9 @@ const App: React.FC = () => {
     }
   };
 
-  const handleLogin = (username: string) => {
-    localStorage.setItem('skkn_app_unlocked', 'true');
-    localStorage.setItem('skkn_logged_user', username);
-    setIsUnlocked(true);
-  };
+  const handleLogout = useCallback(() => {
+    void bienPhapAuthService.signOut();
+  }, []);
 
   const [userInfo, setUserInfo] = useState<UserInfo>({
     topic: '',
@@ -2361,11 +2358,16 @@ Tổ: [Tổ chuyên môn]
   };
 
   if (checkingAuth) {
-    return <div className="h-screen w-screen bg-white flex items-center justify-center"></div>;
+    return (
+      <div className="h-screen w-screen bg-gradient-to-br from-sky-50 to-white flex flex-col items-center justify-center gap-3 text-sky-700">
+        <RefreshCw className="w-8 h-8 animate-spin" />
+        <p className="text-sm font-medium">Đang kiểm tra trạng thái đăng nhập...</p>
+      </div>
+    );
   }
 
   if (!isUnlocked) {
-    return <LockScreen onLogin={handleLogin} />;
+    return <LockScreen auth={authSnap} />;
   }
 
   return (
@@ -2434,26 +2436,46 @@ Tổ: [Tổ chuyên môn]
         </div>
       )}
 
-      {/* Header Button for Settings */}
+      {/* Header Button for Settings & Account */}
       <div className="fixed top-4 right-4 z-50 flex flex-col items-end gap-1">
-        <button
-          onClick={() => setShowApiModal(true)}
-          className="flex items-center gap-2 px-4 py-2.5 bg-white/95 backdrop-blur-md rounded-xl shadow-lg border border-blue-100 hover:bg-blue-50 hover:border-blue-200 hover:shadow-xl transition-all duration-200"
-          title="Cấu hình Model & Kho nhiều API Key xoay vòng"
-        >
-          <Settings size={18} className="text-blue-600" />
-          <span className="text-blue-700 font-semibold text-sm hidden sm:inline">Cài đặt API Key</span>
-          {provider === 'gemini' && (keyStats.total > 0 || serverProxy.available) && (
-            <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${keyStats.active > 0 || serverProxy.available
-              ? 'bg-emerald-100 text-emerald-700'
-              : 'bg-amber-100 text-amber-700'
-              }`}>
-              {keyStats.total > 0
-                ? `${keyStats.active}/${keyStats.total} key`
-                : `Server (${serverProxy.keyCount})`}
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 px-3 py-2 bg-white/95 backdrop-blur-md rounded-xl shadow-lg border border-sky-100">
+            <User size={15} className="text-sky-600 shrink-0" />
+            <span
+              className="text-xs font-medium text-gray-700 max-w-[130px] truncate hidden md:inline"
+              title={authSnap.displayLabel}
+            >
+              {authSnap.displayLabel || 'Tài khoản'}
             </span>
-          )}
-        </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold text-gray-600 hover:text-red-600 hover:bg-red-50 transition-colors"
+              title="Đăng xuất tài khoản"
+            >
+              <LogOut size={14} />
+              <span className="hidden xl:inline">Đăng xuất</span>
+            </button>
+          </div>
+          <button
+            onClick={() => setShowApiModal(true)}
+            className="flex items-center gap-2 px-4 py-2.5 bg-white/95 backdrop-blur-md rounded-xl shadow-lg border border-blue-100 hover:bg-blue-50 hover:border-blue-200 hover:shadow-xl transition-all duration-200"
+            title="Cấu hình Model & Kho nhiều API Key xoay vòng"
+          >
+            <Settings size={18} className="text-blue-600" />
+            <span className="text-blue-700 font-semibold text-sm hidden sm:inline">Cài đặt API Key</span>
+            {provider === 'gemini' && (keyStats.total > 0 || serverProxy.available) && (
+              <span className={`text-[11px] font-bold px-2 py-0.5 rounded-full ${keyStats.active > 0 || serverProxy.available
+                ? 'bg-emerald-100 text-emerald-700'
+                : 'bg-amber-100 text-amber-700'
+                }`}>
+                {keyStats.total > 0
+                  ? `${keyStats.active}/${keyStats.total} key`
+                  : `Server (${serverProxy.keyCount})`}
+              </span>
+            )}
+          </button>
+        </div>
         <a
           href="https://aistudio.google.com/api-keys"
           target="_blank"
