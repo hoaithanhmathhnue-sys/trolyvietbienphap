@@ -1,4 +1,4 @@
-import { GoogleGenAI, Chat, ThinkingLevel } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import {
   SYSTEM_INSTRUCTION,
   FALLBACK_MODELS,
@@ -419,11 +419,137 @@ export const extractGoogleErrorDetail = (error: any): string => {
   return detail.length > 300 ? detail.slice(0, 300) + '…' : detail;
 };
 
-let chatSession: Chat | null = null;
+export interface ChatHistoryTurn {
+  role: 'user' | 'model';
+  parts: Array<{ text: string }>;
+}
+
 let currentApiKey: string | null = null;
 let currentSelectedModel: string | null = null;
 let currentProvider: AiProvider = 'gemini';
-let history: any[] = []; // Store history to restore when switching models or keys
+let history: ChatHistoryTurn[] = []; // Store sanitized history without SDK in-place mutation
+
+const MAX_HISTORY_CHARS = 140_000;
+const MAX_STORED_USER_PROMPT_CHARS = 4_500;
+const MAX_CONTINUATION_ROUNDS = 2;
+
+const extractTurnText = (entry: any): string => {
+  if (!entry) return '';
+  if (typeof entry.text === 'string') return entry.text;
+  if (Array.isArray(entry.parts)) {
+    return entry.parts
+      .filter((p: any) => p && typeof p.text === 'string' && !p.thought)
+      .map((p: any) => p.text)
+      .join('');
+  }
+  return '';
+};
+
+export const sanitizeChatHistory = (rawHistory: any[]): ChatHistoryTurn[] => {
+  if (!Array.isArray(rawHistory)) return [];
+  const cleaned: ChatHistoryTurn[] = [];
+  for (const item of rawHistory) {
+    const role: 'user' | 'model' | null =
+      item?.role === 'user' ? 'user' : item?.role === 'model' ? 'model' : null;
+    if (!role) continue;
+    const text = extractTurnText(item).trim();
+    if (!text) continue;
+    const prev = cleaned[cleaned.length - 1];
+    if (prev && prev.role === role) {
+      if (prev.parts[0].text !== text) {
+        prev.parts[0].text = `${prev.parts[0].text}\n\n${text}`;
+      }
+    } else {
+      cleaned.push({ role, parts: [{ text }] });
+    }
+  }
+  return cleaned;
+};
+
+const compactStoredUserPrompt = (prompt: string): string => {
+  const trimmed = (prompt || '').trim();
+  if (trimmed.length <= MAX_STORED_USER_PROMPT_CHARS) return trimmed;
+  const head = trimmed.slice(0, 2_800).trimEnd();
+  const tail = trimmed.slice(-1_200).trimStart();
+  return `${head}\n\n[... đã rút gọn phần lặp lại hướng dẫn định dạng để giữ ngữ cảnh gọn nhẹ ...]\n\n${tail}`;
+};
+
+const buildRequestContents = (message: string, useChatHistory: boolean): ChatHistoryTurn[] => {
+  const currentTurn: ChatHistoryTurn = { role: 'user', parts: [{ text: message }] };
+  if (!useChatHistory || history.length === 0) {
+    return [currentTurn];
+  }
+
+  const sanitized = sanitizeChatHistory(history);
+  // Clone hoàn toàn để SDK không bao giờ mutate mảng history gốc
+  const turns: ChatHistoryTurn[] = sanitized.map((t) => ({
+    role: t.role,
+    parts: [{ text: t.parts[0].text }],
+  }));
+
+  const totalChars = () => turns.reduce((sum, t) => sum + t.parts[0].text.length, 0);
+  if (totalChars() > MAX_HISTORY_CHARS && turns.length > 8) {
+    // Giữ nguyên 2 turn đầu (dàn ý gốc) và 6 turn gần nhất; rút gọn các turn ở giữa
+    for (let i = 2; i < turns.length - 6 && totalChars() > MAX_HISTORY_CHARS; i++) {
+      const txt = turns[i].parts[0].text;
+      if (txt.length > 4_000) {
+        turns[i].parts[0].text = `${txt.slice(0, 2_400)}\n\n[... đã tóm lược phần giữa để tránh vượt giới hạn token ...]\n\n${txt.slice(-1_000)}`;
+      }
+    }
+  }
+
+  // Nếu turn cuối trong history đã là 'user' (do phiên cũ lỗi dở), gộp sạch tránh 2 user liền nhau
+  const last = turns[turns.length - 1];
+  if (last && last.role === 'user') {
+    turns.pop();
+  }
+  turns.push(currentTurn);
+  return turns;
+};
+
+const shouldAutoContinueOutput = (text: string, finishReason?: string): boolean => {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return false;
+  const reason = (finishReason || '').toUpperCase();
+  if (reason === 'MAX_TOKENS' || reason === 'LENGTH') return true;
+  if (reason && reason !== 'STOP' && reason !== 'FINISH_REASON_UNSPECIFIED') return false;
+
+  // Code block mở nhưng chưa đóng
+  const fenceMatches = trimmed.match(/```/g);
+  if (fenceMatches && fenceMatches.length % 2 === 1) return true;
+
+  const lastLine = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0).pop()?.trim() || '';
+  // Bảng Markdown bị cắt ngay sau dòng tiêu đề/phân cách hoặc thiếu cột cuối
+  if (/^\|[\s\-:|]+$/.test(lastLine)) return true;
+  if (lastLine.startsWith('|') && !lastLine.endsWith('|')) return true;
+
+  // Kết thúc lửng giữa câu (dấu phẩy, chấm phẩy, hai chấm, gạch ngang, mở ngoặc)
+  if (/[,;:(\[-–—]$/.test(lastLine)) return true;
+
+  // Luồng đóng đột ngột không có finishReason và chưa có dấu kết câu
+  if (!reason && trimmed.length >= 250 && !/[.!?…"”»)\]*]$/.test(lastLine)) {
+    return true;
+  }
+
+  return false;
+};
+
+const computeContinuationDelta = (existing: string, continuation: string): string => {
+  if (!continuation) return '';
+  const cleanCont = continuation.replace(/^\s*(?:tiếp tục|phần tiếp theo)[:\-\s]*/i, '');
+  if (!cleanCont) return '';
+  const maxOverlap = Math.min(160, existing.length, cleanCont.length);
+  for (let len = maxOverlap; len >= 8; len--) {
+    if (existing.endsWith(cleanCont.slice(0, len))) {
+      return cleanCont.slice(len);
+    }
+  }
+  const needsSpace =
+    existing.length > 0 &&
+    !/[\s\n]$/.test(existing) &&
+    !/^[\s\n.,;:!?)\]}]/.test(cleanCont);
+  return needsSpace ? ` ${cleanCont}` : cleanCont;
+};
 
 // Model trả 404 (không tồn tại / key chưa được mở) → bỏ qua trong phiên này
 const unavailableModels = new Set<string>();
@@ -488,7 +614,6 @@ export const initializeGeminiChat = (apiKey: string, selectedModel?: string, pro
         ? trimmedSelected
         : defaultModel;
   }
-  chatSession = null;
   history = []; // Reset history on new initialization
 };
 
@@ -512,17 +637,19 @@ export const updateApiKey = (apiKey: string, selectedModel?: string, provider?: 
       currentSelectedModel = trimmed;
     }
   }
-  chatSession = null;
 };
 
 // Lấy lịch sử chat để lưu phiên làm việc
 export const getChatHistory = (): any[] => {
-  return [...history];
+  return sanitizeChatHistory(history).map((t) => ({
+    role: t.role,
+    parts: [{ text: t.parts[0].text }],
+  }));
 };
 
 // Khôi phục lịch sử chat từ phiên đã lưu
 export const setChatHistory = (savedHistory: any[]) => {
-  history = savedHistory || [];
+  history = sanitizeChatHistory(savedHistory || []);
 };
 
 /**
@@ -685,8 +812,8 @@ const extractTextFromRestPayload = (data: any): string => {
 // TIMEOUT & ABORT CONFIGURATION
 // ============================================================
 const REQUEST_TIMEOUT_MS = 4 * 60 * 1000; // 4 phút cho tác vụ không stream (phân tích, thẩm định, sửa DOCX)
-const FIRST_CHUNK_TIMEOUT_MS = 45_000;    // 45s chờ kết nối / chunk đầu tiên
-const INTER_CHUNK_TIMEOUT_MS = 45_000;    // 45s chờ giữa các chunk
+const FIRST_CHUNK_TIMEOUT_MS = 90_000;    // 90s chờ kết nối / chunk đầu tiên (đủ cho thinking dài ở phần cuối)
+const INTER_CHUNK_TIMEOUT_MS = 60_000;    // 60s chờ giữa các chunk
 const TOTAL_STREAM_TIMEOUT_MS = 600_000;  // 10 phút tổng thời gian stream
 
 let currentAbortController: AbortController | null = null;
@@ -705,10 +832,30 @@ export const isStreamActive = (): boolean => {
   return currentAbortController !== null && !currentAbortController.signal.aborted;
 };
 
-const createTimeout = (ms: number, label: string): { promise: Promise<never>; clear: () => void } => {
+const createLinkedAbortController = (parentSignal?: AbortSignal): { controller: AbortController; cleanup: () => void } => {
+  const controller = new AbortController();
+  if (!parentSignal) return { controller, cleanup: () => {} };
+  if (parentSignal.aborted) {
+    controller.abort();
+    return { controller, cleanup: () => {} };
+  }
+  const onParentAbort = () => controller.abort();
+  parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  return {
+    controller,
+    cleanup: () => parentSignal.removeEventListener('abort', onParentAbort),
+  };
+};
+
+const createTimeout = (
+  ms: number,
+  label: string,
+  onTimeout?: () => void
+): { promise: Promise<never>; clear: () => void } => {
   let timerId: ReturnType<typeof setTimeout>;
   const promise = new Promise<never>((_, reject) => {
     timerId = setTimeout(() => {
+      try { onTimeout?.(); } catch { /* ignore */ }
       reject(new Error(`⏰ Timeout: ${label} (${Math.round(ms / 1000)}s). Vui lòng thử lại.`));
     }, ms);
   });
@@ -771,8 +918,13 @@ const callServerProxyStream = async ({
   onChunk: (text: string) => void;
   signal?: AbortSignal;
   abortPromise?: Promise<never>;
-}): Promise<{ fullResponse: string; hasEmittedChunks: boolean }> => {
-  const connectTimeout = createTimeout(FIRST_CHUNK_TIMEOUT_MS, `Kết nối Server Proxy tới ${model}`);
+}): Promise<{ fullResponse: string; hasEmittedChunks: boolean; finishReason?: string }> => {
+  const { controller: attemptAbort, cleanup: cleanupAbort } = createLinkedAbortController(signal);
+  const connectTimeout = createTimeout(
+    FIRST_CHUNK_TIMEOUT_MS,
+    `Kết nối Server Proxy tới ${model}`,
+    () => attemptAbort.abort()
+  );
   let res: Response;
   try {
     const races: Promise<any>[] = [
@@ -780,17 +932,21 @@ const callServerProxyStream = async ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildProxyRequestBody(model, contents, config, true)),
-        signal,
+        signal: attemptAbort.signal,
       }),
       connectTimeout.promise,
     ];
     if (abortPromise) races.push(abortPromise);
     res = await Promise.race(races);
+  } catch (err) {
+    cleanupAbort();
+    throw err;
   } finally {
     connectTimeout.clear();
   }
 
   if (!res.ok) {
+    cleanupAbort();
     const errText = await res.text().catch(() => '');
     const err: any = new Error(errText || `Server proxy got status: ${res.status}`);
     err.status = res.status;
@@ -798,6 +954,7 @@ const callServerProxyStream = async ({
   }
 
   if (!res.body) {
+    cleanupAbort();
     throw new Error('Server proxy không trả về luồng dữ liệu.');
   }
 
@@ -807,12 +964,43 @@ const callServerProxyStream = async ({
   let fullResponse = '';
   let hasEmittedChunks = false;
   let receivedFirstChunk = false;
-  const totalTimeout = createTimeout(TOTAL_STREAM_TIMEOUT_MS, `Tổng thời gian stream từ ${model} quá dài`);
+  let finishReason: string | undefined;
+  const totalTimeout = createTimeout(
+    TOTAL_STREAM_TIMEOUT_MS,
+    `Tổng thời gian stream từ ${model} quá dài`,
+    () => attemptAbort.abort()
+  );
+
+  const processSseLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) return;
+    const jsonStr = line.slice(5).trim();
+    if (!jsonStr || jsonStr === '[DONE]') return;
+    try {
+      const parsed = JSON.parse(jsonStr);
+      const reason = parsed?.candidates?.[0]?.finishReason;
+      if (reason) finishReason = String(reason);
+      const text = extractTextFromRestPayload(parsed);
+      if (text) {
+        receivedFirstChunk = true;
+        hasEmittedChunks = true;
+        const cleanText = sanitizeAIOutput(text);
+        onChunk(cleanText);
+        fullResponse += cleanText;
+      }
+    } catch {
+      // Bỏ qua frame SSE không đầy đủ
+    }
+  };
 
   try {
     while (true) {
       const timeoutMs = receivedFirstChunk ? INTER_CHUNK_TIMEOUT_MS : FIRST_CHUNK_TIMEOUT_MS;
-      const chunkTimeout = createTimeout(timeoutMs, `Chờ phản hồi từ ${model}`);
+      const chunkTimeout = createTimeout(
+        timeoutMs,
+        `Chờ phản hồi từ ${model}`,
+        () => attemptAbort.abort()
+      );
       let readResult: ReadableStreamReadResult<Uint8Array>;
       try {
         const races: Promise<any>[] = [reader.read(), chunkTimeout.promise, totalTimeout.promise];
@@ -829,31 +1017,24 @@ const callServerProxyStream = async ({
       buffer = lines.pop() || '';
 
       for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const jsonStr = line.slice(5).trim();
-        if (!jsonStr || jsonStr === '[DONE]') continue;
-        try {
-          const parsed = JSON.parse(jsonStr);
-          const text = extractTextFromRestPayload(parsed);
-          if (text) {
-            receivedFirstChunk = true;
-            hasEmittedChunks = true;
-            const cleanText = sanitizeAIOutput(text);
-            onChunk(cleanText);
-            fullResponse += cleanText;
-          }
-        } catch {
-          // Bỏ qua frame SSE không đầy đủ
-        }
+        processSseLine(rawLine);
+      }
+    }
+
+    // Flush bộ đệm UTF-8 và frame SSE cuối cùng khi luồng đóng
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      for (const rawLine of buffer.split(/\r?\n/)) {
+        processSseLine(rawLine);
       }
     }
   } finally {
     totalTimeout.clear();
+    cleanupAbort();
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
 
-  return { fullResponse, hasEmittedChunks };
+  return { fullResponse, hasEmittedChunks, finishReason };
 };
 
 // Helper lấy danh sách key ứng viên cho 1 model (tôn trọng provider và allowKeyRotation)
@@ -1154,7 +1335,7 @@ const runStreamWithResilience = async ({
   onRetry,
   provider,
   thinkingLevel = ThinkingLevel.MEDIUM,
-  enableSearch = true,
+  enableSearch = false,
   logLabel,
 }: {
   message: string;
@@ -1191,7 +1372,24 @@ const runStreamWithResilience = async ({
     notifyFallback(null);
   };
 
-  const executeStreamPass = async (): Promise<string> => {
+  const getSoonestModelCooldownMs = (models: string[]): number | null => {
+    let soonest: number | null = null;
+    for (const m of models) {
+      const cd = apiKeyManager.getSoonestCooldownMs(m, 'gemini');
+      if (cd !== null && cd > 0 && (soonest === null || cd < soonest)) {
+        soonest = cd;
+      }
+    }
+    return soonest;
+  };
+
+  const executeSingleTurn = async (
+    requestContents: ChatHistoryTurn[],
+    turnOnChunk: (text: string) => void,
+    turnOnRetry: (() => void) | undefined,
+    turnEnableSearch: boolean,
+    turnLabel: string
+  ): Promise<{ text: string; finishReason?: string }> => {
     const modelsToTry = getOrderedModels(undefined, activeProvider);
     let lastError: any = null;
     const errors: any[] = [];
@@ -1200,7 +1398,7 @@ const runStreamWithResilience = async ({
       (activeProvider === 'gemini' ? apiKeyManager.getActiveKey(modelsToTry[0], 'gemini') : '') ||
       '';
 
-    console.log(`🚀 [${logLabel}] (${activeProvider}) Bắt đầu. Chuỗi model: ${modelsToTry.join(' → ')}`);
+    console.log(`🚀 [${turnLabel}] (${activeProvider}) Bắt đầu. Chuỗi model: ${modelsToTry.join(' → ')}`);
 
     for (let mIdx = 0; mIdx < modelsToTry.length; mIdx++) {
       const model = modelsToTry[mIdx];
@@ -1218,9 +1416,10 @@ const runStreamWithResilience = async ({
         while (true) {
           if (abortController.signal.aborted) throw new Error('Đã hủy yêu cầu.');
           let hasEmittedChunks = false;
+          const { controller: attemptAbort, cleanup: cleanupAttemptAbort } = createLinkedAbortController(abortController.signal);
 
           try {
-            console.log(`🤖 [${logLabel}] Model ${model} | Key [${kIdx + 1}/${keysForModel.length}] (${apiKeyManager.maskKey(keyToUse)})`);
+            console.log(`🤖 [${turnLabel}] Model ${model} | Key [${kIdx + 1}/${keysForModel.length}] (${apiKeyManager.maskKey(keyToUse)})`);
             const ai = createGoogleAiClient(keyToUse, activeProvider);
             const chatConfig = createGeminiConfig({
               provider: activeProvider,
@@ -1228,47 +1427,52 @@ const runStreamWithResilience = async ({
               systemInstruction: SYSTEM_INSTRUCTION,
               maxOutputTokens: 65536,
               thinkingLevel,
-              tools: enableSearch && activeProvider !== 'agent-platform' ? [{ googleSearch: {} }] : undefined,
+              tools:
+                turnEnableSearch && !retriedWithoutTools && activeProvider !== 'agent-platform'
+                  ? [{ googleSearch: {} }]
+                  : undefined,
             });
 
-            const connectTimeout = createTimeout(FIRST_CHUNK_TIMEOUT_MS, `Kết nối tới model ${model}`);
+            // Gọi trực tiếp ai.models.generateContentStream (KHÔNG dùng ai.chats.create / chat.sendMessageStream
+            // vì @google/genai ghi đè toàn bộ config khi truyền abortSignal và mutate mảng history gốc).
+            const connectTimeout = createTimeout(
+              FIRST_CHUNK_TIMEOUT_MS,
+              `Kết nối tới model ${model}`,
+              () => attemptAbort.abort()
+            );
             let responseStream: any;
             try {
-              if (useChatHistory) {
-                chatSession = ai.chats.create({
+              responseStream = await Promise.race([
+                ai.models.generateContentStream({
                   model,
-                  config: chatConfig,
-                  history,
-                });
-                responseStream = await Promise.race([
-                  chatSession.sendMessageStream({ message, config: { abortSignal: abortController.signal } }),
-                  connectTimeout.promise,
-                  abortPromise,
-                ]);
-              } else {
-                responseStream = await Promise.race([
-                  ai.models.generateContentStream({
-                    model,
-                    config: { ...chatConfig, abortSignal: abortController.signal },
-                    contents: [{ role: 'user', parts: [{ text: message }] }],
-                  }),
-                  connectTimeout.promise,
-                  abortPromise,
-                ]);
-              }
+                  config: { ...chatConfig, abortSignal: attemptAbort.signal },
+                  contents: requestContents,
+                }),
+                connectTimeout.promise,
+                abortPromise,
+              ]);
             } finally {
               connectTimeout.clear();
             }
 
             let fullResponse = "";
             let receivedFirstChunk = false;
-            const totalTimeout = createTimeout(TOTAL_STREAM_TIMEOUT_MS, `Tổng thời gian stream từ ${model} quá dài`);
+            let finishReason: string | undefined;
+            const totalTimeout = createTimeout(
+              TOTAL_STREAM_TIMEOUT_MS,
+              `Tổng thời gian stream từ ${model} quá dài`,
+              () => attemptAbort.abort()
+            );
 
             try {
               const iterator = responseStream[Symbol.asyncIterator]();
               while (true) {
                 const timeoutMs = receivedFirstChunk ? INTER_CHUNK_TIMEOUT_MS : FIRST_CHUNK_TIMEOUT_MS;
-                const chunkTimeout = createTimeout(timeoutMs, `Chờ phản hồi tiếp theo từ ${model}`);
+                const chunkTimeout = createTimeout(
+                  timeoutMs,
+                  `Chờ phản hồi tiếp theo từ ${model}`,
+                  () => attemptAbort.abort()
+                );
                 let chunkResult: IteratorResult<any>;
                 try {
                   chunkResult = await Promise.race([
@@ -1284,11 +1488,13 @@ const runStreamWithResilience = async ({
                 if (chunkResult.done) break;
 
                 const chunk = chunkResult.value;
+                const reason = chunk?.candidates?.[0]?.finishReason;
+                if (reason) finishReason = String(reason);
                 if (chunk?.text) {
                   receivedFirstChunk = true;
                   hasEmittedChunks = true;
                   const cleanText = sanitizeAIOutput(chunk.text);
-                  onChunk(cleanText);
+                  turnOnChunk(cleanText);
                   fullResponse += cleanText;
                 }
               }
@@ -1300,17 +1506,13 @@ const runStreamWithResilience = async ({
               throw new Error("Model không phản hồi nội dung văn bản (hoặc bị chặn nội dung).");
             }
 
-            // Thành công: đồng bộ key đang hoạt động & cập nhật history
+            // Thành công: đồng bộ key đang hoạt động
             if (activeProvider === 'gemini' && keyToUse !== currentApiKey) {
               currentApiKey = keyToUse;
               emitKeyChanged(keyToUse);
             }
-            if (useChatHistory) {
-              history.push({ role: 'user', parts: [{ text: message }] });
-              history.push({ role: 'model', parts: [{ text: fullResponse }] });
-            }
-            console.log(`✅ [${logLabel}] Hoàn tất với ${model}, ${fullResponse.length} ký tự`);
-            return fullResponse;
+            console.log(`✅ [${turnLabel}] Hoàn tất với ${model}, ${fullResponse.length} ký tự (finishReason=${finishReason || 'N/A'})`);
+            return { text: fullResponse, finishReason };
 
           } catch (error: any) {
             lastError = error;
@@ -1318,14 +1520,14 @@ const runStreamWithResilience = async ({
             if (abortController.signal.aborted) throw new Error('Đã hủy yêu cầu.');
 
             const errorType = parseApiError(error);
-            console.error(`❌ [${logLabel}] ${model} (${apiKeyManager.maskKey(keyToUse)}) lỗi ${errorType}:`, error?.message || error);
+            console.error(`❌ [${turnLabel}] ${model} (${apiKeyManager.maskKey(keyToUse)}) lỗi ${errorType}:`, error?.message || error);
 
             // Nếu đã phát 1 phần nội dung ra UI mà không có callback rollback → dừng để tránh lặp chữ
-            if (hasEmittedChunks && !onRetry) {
+            if (hasEmittedChunks && !turnOnRetry) {
               throw error;
             }
-            if (hasEmittedChunks && onRetry) {
-              onRetry();
+            if (hasEmittedChunks && turnOnRetry) {
+              turnOnRetry();
             }
 
             const cacheK = modelCacheKey(model, activeProvider);
@@ -1335,8 +1537,12 @@ const runStreamWithResilience = async ({
               retriedWithoutThinking = true;
               continue;
             }
-            // Lỗi tools → gửi lại đúng key + model này không kèm tools
-            if (errorType === 'INVALID_ARGUMENT' && isToolsConfigError(error) && !retriedWithoutTools && !noToolsModels.has(cacheK)) {
+            // Lỗi tools (kể cả Free Tier chặn Google Search) → gửi lại đúng key + model này không kèm tools
+            if (
+              turnEnableSearch &&
+              !retriedWithoutTools &&
+              (isToolsConfigError(error) || errorType === 'PERMISSION_DENIED' || errorType === 'INVALID_ARGUMENT')
+            ) {
               noToolsModels.add(cacheK);
               retriedWithoutTools = true;
               continue;
@@ -1378,6 +1584,8 @@ const runStreamWithResilience = async ({
 
             // Các lỗi cứng khác (400 payload xấu, Agent Platform 401/429...)
             throw error;
+          } finally {
+            cleanupAttemptAbort();
           }
         }
 
@@ -1389,22 +1597,19 @@ const runStreamWithResilience = async ({
         let proxyEmitted = false;
         try {
           notifyFallback(`🛡️ Đang kết nối kho key dự phòng bảo mật trên máy chủ (${model})...`);
-          const proxyContents = useChatHistory
-            ? [...history, { role: 'user', parts: [{ text: message }] }]
-            : [{ role: 'user', parts: [{ text: message }] }];
           const proxyConfig = createGeminiConfig({
             provider: activeProvider,
             model,
             systemInstruction: SYSTEM_INSTRUCTION,
             maxOutputTokens: 65536,
             thinkingLevel,
-            tools: enableSearch ? [{ googleSearch: {} }] : undefined,
+            tools: turnEnableSearch ? [{ googleSearch: {} }] : undefined,
           });
-          const { fullResponse, hasEmittedChunks } = await callServerProxyStream({
+          const { fullResponse, hasEmittedChunks, finishReason } = await callServerProxyStream({
             model,
-            contents: proxyContents,
+            contents: requestContents,
             config: proxyConfig,
-            onChunk,
+            onChunk: turnOnChunk,
             signal: abortController.signal,
             abortPromise,
           });
@@ -1412,19 +1617,15 @@ const runStreamWithResilience = async ({
           if (!fullResponse.trim()) {
             throw new Error("Model không phản hồi nội dung văn bản.");
           }
-          if (useChatHistory) {
-            history.push({ role: 'user', parts: [{ text: message }] });
-            history.push({ role: 'model', parts: [{ text: fullResponse }] });
-          }
-          console.log(`✅ [${logLabel}] Hoàn tất qua Server Proxy với ${model}, ${fullResponse.length} ký tự`);
-          return fullResponse;
+          console.log(`✅ [${turnLabel}] Hoàn tất qua Server Proxy với ${model}, ${fullResponse.length} ký tự (finishReason=${finishReason || 'N/A'})`);
+          return { text: fullResponse, finishReason };
         } catch (proxyError: any) {
           lastError = proxyError;
           errors.push(proxyError);
           if (abortController.signal.aborted) throw new Error('Đã hủy yêu cầu.');
-          if (proxyEmitted && !onRetry) throw proxyError;
-          if (proxyEmitted && onRetry) onRetry();
-          console.warn(`⚠️ [${logLabel}] Server Proxy (${model}) lỗi:`, proxyError?.message || proxyError);
+          if (proxyEmitted && !turnOnRetry) throw proxyError;
+          if (proxyEmitted && turnOnRetry) turnOnRetry();
+          console.warn(`⚠️ [${turnLabel}] Server Proxy (${model}) lỗi:`, proxyError?.message || proxyError);
           if (parseApiError(proxyError) === 'NOT_FOUND') {
             unavailableModels.add(modelCacheKey(model, activeProvider));
           }
@@ -1435,7 +1636,7 @@ const runStreamWithResilience = async ({
       const nextModel = modelsToTry[mIdx + 1];
       if (nextModel) {
         const reason = lastError ? fallbackReason(lastError) : 'đang tạm nghỉ';
-        console.log(`⏭️ [${logLabel}] Tự động chuyển từ ${model} sang ${nextModel} (${reason})...`);
+        console.log(`⏭️ [${turnLabel}] Tự động chuyển từ ${model} sang ${nextModel} (${reason})...`);
         notifyFallback(
           `🔄 Tự động chuyển từ ${model} sang ${nextModel} (do ${model} ${reason})...`
         );
@@ -1449,38 +1650,127 @@ const runStreamWithResilience = async ({
     );
   };
 
-  try {
-    const result = await executeStreamPass();
-    finish();
-    return result;
-  } catch (firstError: any) {
-    if (abortController.signal.aborted) {
-      finish();
-      throw new Error('Đã hủy yêu cầu.');
-    }
+  const executeWithRpmWait = async (
+    requestContents: ChatHistoryTurn[],
+    turnOnChunk: (text: string) => void,
+    turnOnRetry: (() => void) | undefined,
+    turnEnableSearch: boolean,
+    turnLabel: string
+  ): Promise<{ text: string; finishReason?: string }> => {
+    try {
+      return await executeSingleTurn(requestContents, turnOnChunk, turnOnRetry, turnEnableSearch, turnLabel);
+    } catch (firstError: any) {
+      if (abortController.signal.aborted) {
+        throw new Error('Đã hủy yêu cầu.');
+      }
 
-    // Nếu tất cả key chỉ đang tạm nghỉ RPM ngắn (<= 35 giây) → tự chờ đếm ngược rồi thử lại 1 nhịp!
-    const errType = parseApiError(firstError);
-    if (activeProvider === 'gemini' && (errType === 'RATE_LIMIT' || errType === 'QUOTA_EXCEEDED')) {
-      const soonestMs = apiKeyManager.getSoonestCooldownMs(getOrderedModels(undefined, activeProvider)[0], 'gemini');
-      if (soonestMs !== null && soonestMs > 0 && soonestMs <= 35_000) {
-        const waitSec = Math.ceil(soonestMs / 1000);
-        notifyFallback(`⏳ Hạn mức tốc độ (RPM) sẽ hồi phục sau ${waitSec}s — đang tự động chờ để tiếp tục...`);
-        try {
+      // Nếu tất cả key chỉ đang tạm nghỉ RPM ngắn (<= 35 giây) → tự chờ đếm ngược rồi thử lại 1 nhịp!
+      const errType = parseApiError(firstError);
+      if (activeProvider === 'gemini' && (errType === 'RATE_LIMIT' || errType === 'QUOTA_EXCEEDED')) {
+        const soonestMs = getSoonestModelCooldownMs(getOrderedModels(undefined, activeProvider));
+        if (soonestMs !== null && soonestMs > 0 && soonestMs <= 35_000) {
+          const waitSec = Math.ceil(soonestMs / 1000);
+          notifyFallback(`⏳ Hạn mức tốc độ (RPM) sẽ hồi phục sau ${waitSec}s — đang tự động chờ để tiếp tục...`);
           await sleepWithAbort(soonestMs + 1000, abortController.signal);
-          onRetry?.();
-          const retryResult = await executeStreamPass();
-          finish();
-          return retryResult;
-        } catch (retryError) {
-          finish();
-          throw retryError;
+          turnOnRetry?.();
+          return await executeSingleTurn(requestContents, turnOnChunk, turnOnRetry, turnEnableSearch, turnLabel);
         }
+      }
+      throw firstError;
+    }
+  };
+
+  try {
+    const baseContents = buildRequestContents(message, useChatHistory);
+    let { text: combinedText, finishReason } = await executeWithRpmWait(
+      baseContents,
+      onChunk,
+      onRetry,
+      enableSearch,
+      logLabel
+    );
+
+    // Tự động viết tiếp liền mạch (tối đa 2 vòng) nếu đầu ra bị cắt do MAX_TOKENS hoặc ngắt giữa câu/bảng
+    for (let round = 1; round <= MAX_CONTINUATION_ROUNDS; round++) {
+      if (abortController.signal.aborted || !shouldAutoContinueOutput(combinedText, finishReason)) {
+        break;
+      }
+      console.warn(`⚠️ [${logLabel}] Nội dung bị cắt giữa chừng (finishReason=${finishReason || 'none'}), tự động viết tiếp vòng ${round}/${MAX_CONTINUATION_ROUNDS}...`);
+      notifyFallback(`✍️ AI đang tự động viết tiếp cho trọn vẹn phần cuối (lượt ${round}/${MAX_CONTINUATION_ROUNDS})...`);
+
+      const tailExcerpt = combinedText.slice(-900);
+      const contPrompt = `Nội dung của bạn ở lượt ngay trước vừa bị ngắt giữa chừng tại đoạn cuối sau:\n"""\n${tailExcerpt}\n"""\n\nHãy VIẾT TIẾP NGAY TỪ CHỖ BỊ DỪNG cho đến khi hoàn thiện trọn vẹn toàn bộ mục đang viết (bao gồm đầy đủ bảng biểu, kết luận/kiến nghị/tài liệu tham khảo nếu mục này yêu cầu). KHÔNG lặp lại nội dung đã viết trước đó, không thêm lời chào hay lời giải thích.`;
+      const contContents: ChatHistoryTurn[] = [
+        ...baseContents,
+        { role: 'model', parts: [{ text: combinedText }] },
+        { role: 'user', parts: [{ text: contPrompt }] },
+      ];
+
+      const OVERLAP_BUFFER_LEN = 160;
+      let contRaw = '';
+      let contFlushed = false;
+      let contDeltaTotal = '';
+
+      try {
+        const contResult = await executeWithRpmWait(
+          contContents,
+          (piece) => {
+            contRaw += piece;
+            if (!contFlushed) {
+              if (contRaw.length >= OVERLAP_BUFFER_LEN) {
+                const delta = computeContinuationDelta(combinedText, contRaw);
+                contFlushed = true;
+                if (delta) {
+                  contDeltaTotal += delta;
+                  onChunk(delta);
+                }
+              }
+            } else {
+              contDeltaTotal += piece;
+              onChunk(piece);
+            }
+          },
+          () => {
+            if (!contFlushed) {
+              contRaw = '';
+            }
+          },
+          false,
+          `${logLabel}:Continue${round}`
+        );
+
+        if (!contFlushed && contRaw.length > 0) {
+          const delta = computeContinuationDelta(combinedText, contRaw);
+          if (delta) {
+            contDeltaTotal += delta;
+            onChunk(delta);
+          }
+        }
+
+        if (!contDeltaTotal.trim()) {
+          break;
+        }
+        combinedText += contDeltaTotal;
+        finishReason = contResult.finishReason;
+      } catch (contErr: any) {
+        if (abortController.signal.aborted) {
+          throw new Error('Đã hủy yêu cầu.');
+        }
+        console.warn(`⚠️ [${logLabel}] Không thể tự viết tiếp vòng ${round}, giữ nguyên phần đã tạo:`, contErr?.message || contErr);
+        break;
       }
     }
 
+    if (useChatHistory) {
+      history.push({ role: 'user', parts: [{ text: compactStoredUserPrompt(message) }] });
+      history.push({ role: 'model', parts: [{ text: combinedText }] });
+    }
+
     finish();
-    throw firstError;
+    return combinedText;
+  } catch (err: any) {
+    finish();
+    throw err;
   }
 };
 
@@ -1523,7 +1813,7 @@ export const sendMessageStream = async (
     onRetry,
     provider,
     thinkingLevel,
-    enableSearch: true,
+    enableSearch: false,
     logLabel: 'ChatStream',
   });
 };
