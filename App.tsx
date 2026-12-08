@@ -1802,6 +1802,9 @@ SGK: ${userInfo.textbook}
 
     try {
       let isFirstChunk = true;
+      let streamedDoc = documentBeforeSection;
+      let lastFlushTime = 0;
+      const FLUSH_INTERVAL_MS = 120;
       // Tiêm healing context vào prompt nếu đang ở chế độ Cải thiện
       const finalPrompt = healingSnippet + currentStepPrompt;
       await sendMessageStream(
@@ -1811,16 +1814,24 @@ SGK: ${userInfo.textbook}
             // Ngăn phần mới dính liền vào dòng cuối của phần trước
             const piece = isFirstChunk ? `\n\n${chunk}` : chunk;
             isFirstChunk = false;
-            setState(prev => ({
-              ...prev,
-              fullDocument: prev.fullDocument + piece
-            }));
+            streamedDoc += piece;
+            const now = Date.now();
+            if (now - lastFlushTime >= FLUSH_INTERVAL_MS) {
+              lastFlushTime = now;
+              const snapshot = streamedDoc;
+              setState(prev => ({
+                ...prev,
+                fullDocument: snapshot
+              }));
+            }
           }
         },
         provider,
         ThinkingLevel.MEDIUM,
         () => {
           isFirstChunk = true;
+          streamedDoc = documentBeforeSection;
+          lastFlushTime = 0;
           if (shouldAppend) {
             setState(prev => ({ ...prev, fullDocument: documentBeforeSection }));
           }
@@ -1829,22 +1840,29 @@ SGK: ${userInfo.textbook}
 
       setFallbackNotice(null);
       setFailedStep(null);
-      setState(prev => ({ ...prev, isStreaming: false }));
+      // Phần 4 (KET_LUAN) là phần nội dung cuối cùng → chuyển thẳng COMPLETED để không bị khựng lại trước nút Xuất Word/Phụ lục
+      const finishedStep = nextStepEnum === GenerationStep.KET_LUAN ? GenerationStep.COMPLETED : nextStepEnum;
+      setState(prev => ({
+        ...prev,
+        isStreaming: false,
+        step: finishedStep,
+        ...(shouldAppend ? { fullDocument: streamedDoc } : {})
+      }));
 
-      // Tự động gọi hàm kế tiếp nếu chưa tới bài toán COMPLETED
+      // Tự động gọi hàm kế tiếp nếu chưa tới COMPLETED
       // Timeout một xíu để mượt UX render. Gọi qua ref để dùng closure của lần render mới nhất
       // (closure hiện tại vẫn giữ fullDocument/apiKey cũ từ lúc bấm nút).
-      if (nextStepEnum !== GenerationStep.COMPLETED) {
+      if (finishedStep !== GenerationStep.COMPLETED) {
         if (autoGenerateRef.current) {
           setTimeout(() => {
-            generateNextSectionRef.current(nextStepEnum);
+            generateNextSectionRef.current(finishedStep);
           }, 1500);
         }
       } else {
         // Nếu đã hoàn thành, tự động tạo phụ lục
         setTimeout(() => {
           generateAppendixRef.current();
-        }, 3000);
+        }, 2000);
       }
 
     } catch (error: any) {

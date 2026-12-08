@@ -93,7 +93,10 @@ export default async function handler(req: Request): Promise<Response> {
         : payload.systemInstruction;
   }
   if (payload.generationConfig && typeof payload.generationConfig === 'object') {
-    googleBody.generationConfig = payload.generationConfig;
+    const { abortSignal: _abortSignal, httpOptions: _httpOptions, ...safeGenConfig } = payload.generationConfig;
+    void _abortSignal;
+    void _httpOptions;
+    googleBody.generationConfig = safeGenConfig;
   }
   if (Array.isArray(payload.tools) && payload.tools.length > 0) {
     googleBody.tools = payload.tools;
@@ -105,10 +108,14 @@ export default async function handler(req: Request): Promise<Response> {
 
   // Chọn điểm bắt đầu ngẫu nhiên để phân tải đều giữa nhiều người dùng đồng thời
   const startOffset = Math.floor(Math.random() * keys.length);
+  const maxAttempts = Math.min(keys.length, 6);
   let lastStatus = 502;
   let lastErrorText = JSON.stringify({ error: { message: 'Không thể kết nối Google AI.' } });
 
-  for (let i = 0; i < keys.length; i++) {
+  for (let i = 0; i < maxAttempts; i++) {
+    if (req.signal?.aborted) {
+      return jsonResponse({ error: { code: 499, message: 'Client aborted request' } }, 499);
+    }
     const key = keys[(startOffset + i) % keys.length];
     try {
       const upstream = await fetch(endpoint, {
@@ -118,6 +125,7 @@ export default async function handler(req: Request): Promise<Response> {
           'x-goog-api-key': key,
         },
         body: JSON.stringify(googleBody),
+        signal: req.signal,
       });
 
       if (upstream.ok) {
